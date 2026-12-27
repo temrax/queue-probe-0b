@@ -102,6 +102,23 @@ export function resolveCandidateDirective(git, candidateSha, parentSha, prHeadSh
   return { directive, directiveFile: file };
 }
 
+// An entry may be visible before GitHub has built its candidate. Keep it in
+// position, but never use missing data as evidence for a plan or approval.
+function hasCandidateIdentity(entry) {
+  return !!entry && typeof entry.id === 'string' && entry.id.trim().length > 0 &&
+    [1, 2].includes(entry.position) &&
+    Number.isSafeInteger(entry.prNumber) && entry.prNumber > 0 &&
+    [entry.headSha, entry.baseSha, entry.prHeadSha].every(
+      (sha) => typeof sha === 'string' && /^[0-9a-f]{40}$/u.test(sha),
+    );
+}
+
+function matchesPlan(entry, marker) {
+  return hasCandidateIdentity(entry) && entry.id === marker.entry_id &&
+    entry.headSha === marker.candidate_sha && entry.prNumber === marker.pr_number &&
+    entry.prHeadSha === marker.pr_head_sha;
+}
+
 /** Execute Phase 1 (`plan` / positive position capture) for candidate Q. */
 export async function runPlanPhase({ git, api, env, nowIso = () => new Date().toISOString() }) {
   const candidateSha = env.GITHUB_SHA;
@@ -124,8 +141,9 @@ export async function runPlanPhase({ git, api, env, nowIso = () => new Date().to
   if (!entry) {
     throw new Error(`Candidate ${candidateSha} has no active mergeQueue entry`);
   }
+  if (!hasCandidateIdentity(entry)) throw new Error('Incomplete candidate identity in queue plan');
   const pred = entry.position === 2 ? queue.entries.find((e) => e.position === 1) ?? null : null;
-  if (entry.position === 2 && (!pred || pred.headSha !== parentSha)) {
+  if (entry.position === 2 && (!hasCandidateIdentity(pred) || pred.id === entry.id || pred.headSha !== parentSha)) {
     throw new Error(`Position-2 entry ${entry.id} parent ${parentSha} does not match position-1 entry ${pred?.headSha ?? 'none'}`);
   }
 
@@ -169,11 +187,14 @@ export async function checkSuccessorBarrierOnce({ git, api, ownMarker }) {
   const queue = await api.getQueueSnapshot();
   const pos1 = queue.entries.find((e) => e.position === 1);
   const pos2 = queue.entries.find((e) => e.position === 2);
-  if (!pos1 || pos1.id !== e1 || pos1.headSha !== q1) {
+  if (!matchesPlan(pos1, ownMarker)) {
     return { ready: false, reason: 'own_pos1_entry_missing_or_changed' };
   }
   if (!pos2 || pos2.headSha === q1) {
     return { ready: false, reason: 'no_pos2_entry_yet' };
+  }
+  if (!hasCandidateIdentity(pos2) || pos2.id === e1) {
+    return { ready: false, reason: 'pos2_candidate_not_ready' };
   }
   const q2 = pos2.headSha;
   const e2 = pos2.id;
@@ -196,9 +217,8 @@ export async function checkSuccessorBarrierOnce({ git, api, ownMarker }) {
   }
   if (
     bMarker.schema !== 'stage0b-p-marker-v1' ||
-    bMarker.candidate_sha !== q2 ||
+    !matchesPlan(pos2, bMarker) ||
     bMarker.sole_parent !== q1 ||
-    bMarker.entry_id !== e2 ||
     bMarker.position !== 2 ||
     bMarker.predecessor_entry_id !== e1 ||
     bMarker.predecessor_sha !== q1 ||
@@ -251,6 +271,9 @@ export async function checkFinalApprovalOnce({ api, ownMarker }) {
       reason: 'original_entry_or_candidate_removed_from_queue',
       evidence: { liveMain, queueEntries: queue.entries },
     };
+  }
+  if (!matchesPlan(liveEntry, ownMarker)) {
+    return { status: 'abort', reason: 'incomplete_or_changed_entry_identity', evidence: { liveMain, liveEntry } };
   }
   if (initialPos === 2 && parentSha === initialMain) {
     return {
@@ -356,16 +379,20 @@ async function cliMain() {
         `n=${name}`,
       );
       const repoNode = q.data.repository;
+      const nodes = repoNode.mergeQueue?.entries?.nodes;
+      if (!Array.isArray(nodes) || nodes.some((n) => !n?.id || !Number.isSafeInteger(n.position))) {
+        throw new Error('Queue snapshot missing entry list, ID or position');
+      }
       return {
         mainOid: repoNode.defaultBranchRef.target.oid,
-        entries: (repoNode.mergeQueue?.entries?.nodes ?? []).map((n) => ({
+        entries: nodes.map((n) => ({
           id: n.id,
           position: n.position,
           state: n.state,
-          baseSha: n.baseCommit.oid,
-          headSha: n.headCommit.oid,
-          prNumber: n.pullRequest.number,
-          prHeadSha: n.pullRequest.headRefOid,
+          baseSha: n.baseCommit?.oid ?? null,
+          headSha: n.headCommit?.oid ?? null,
+          prNumber: n.pullRequest?.number ?? null,
+          prHeadSha: n.pullRequest?.headRefOid ?? null,
         })),
       };
     },
