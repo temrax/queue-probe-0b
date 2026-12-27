@@ -1,0 +1,122 @@
+{
+  "name": "queue-gate",
+  "on": {
+    "pull_request": { "types": ["opened", "synchronize", "reopened", "ready_for_review"] },
+    "merge_group": { "types": ["checks_requested"] }
+  },
+  "permissions": {},
+  "jobs": {
+    "scope": {
+      "name": "PR scope",
+      "if": "${{ github.event_name == 'pull_request' }}",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 5,
+      "permissions": { "contents": "read" },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": { "ref": "${{ github.workflow_sha }}", "fetch-depth": 0, "persist-credentials": false }
+        },
+        {
+          "name": "Verify workflow source equals GITHUB_WORKFLOW_SHA",
+          "shell": "bash",
+          "run": "test \"$(git rev-parse HEAD)\" = \"$GITHUB_WORKFLOW_SHA\""
+        },
+        {
+          "name": "Fetch proposed PR head and main as Git data only",
+          "shell": "bash",
+          "run": "git fetch --no-tags --quiet origin \"$GITHUB_SHA\" +refs/heads/main:refs/remotes/origin/main"
+        }
+      ]
+    },
+    "plan": {
+      "name": "queue-gate P",
+      "if": "${{ github.event_name == 'merge_group' }}",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 10,
+      "permissions": { "contents": "read", "actions": "read", "pull-requests": "read" },
+      "outputs": {
+        "planned": "${{ steps.plan.outputs.planned }}",
+        "marker_json": "${{ steps.plan.outputs.marker_json }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": { "ref": "${{ github.workflow_sha }}", "fetch-depth": 0, "persist-credentials": false }
+        },
+        {
+          "name": "Verify checked-out commit is workflow source",
+          "shell": "bash",
+          "run": "test \"$(git rev-parse HEAD)\" = \"$GITHUB_WORKFLOW_SHA\""
+        },
+        {
+          "name": "Fetch candidate commit and main as Git objects only",
+          "shell": "bash",
+          "run": "git fetch --no-tags --quiet origin \"$GITHUB_SHA\" +refs/heads/main:refs/remotes/origin/main"
+        },
+        {
+          "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+          "with": { "node-version": "26.13.1" }
+        },
+        {
+          "id": "plan",
+          "name": "Capture run-bound queue position, predecessor, and candidate-specific directive",
+          "shell": "bash",
+          "env": { "GH_TOKEN": "${{ github.token }}" },
+          "run": "node scripts/probe/queue-gate.mjs plan"
+        },
+        {
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "if": "${{ !cancelled() }}",
+          "with": {
+            "name": "stage0b-p-marker-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/qg-plan/p-marker.json",
+            "if-no-files-found": "error"
+          }
+        }
+      ]
+    },
+    "gate": {
+      "name": "queue-gate",
+      "needs": ["plan"],
+      "if": "${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 20,
+      "permissions": { "contents": "read", "actions": "read", "checks": "read", "pull-requests": "read" },
+      "steps": [
+        {
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": { "ref": "${{ github.workflow_sha }}", "fetch-depth": 0, "persist-credentials": false }
+        },
+        {
+          "name": "Verify checked-out commit is workflow source",
+          "shell": "bash",
+          "run": "test \"$(git rev-parse HEAD)\" = \"$GITHUB_WORKFLOW_SHA\""
+        },
+        {
+          "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+          "with": { "node-version": "26.13.1" }
+        },
+        {
+          "name": "Execute event-driven Stage 0b gate",
+          "shell": "bash",
+          "env": {
+            "GH_TOKEN": "${{ github.token }}",
+            "PLANNED": "${{ needs.plan.outputs.planned }}",
+            "MARKER_JSON": "${{ needs.plan.outputs.marker_json }}"
+          },
+          "run": "node scripts/probe/queue-gate.mjs gate"
+        },
+        {
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "if": "${{ !cancelled() && github.event_name == 'merge_group' }}",
+          "with": {
+            "name": "stage0b-gate-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/qg-gate",
+            "if-no-files-found": "ignore"
+          }
+        }
+      ]
+    }
+  }
+}
